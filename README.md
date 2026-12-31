@@ -9,6 +9,8 @@ This project trains a small neural network to make that decision. It uses **HDPO
 ```bash
 uv sync --extra dev
 uv run python src/main.py     # train and compare, under a minute on a laptop CPU
+uv run python src/main.py --ppo   # also train the PPO challenger
+uv run python src/compare.py      # order-up-to vs HDPO vs PPO, three seeds
 uv run pytest
 ```
 
@@ -62,6 +64,7 @@ You would need PPO-style methods when you can't write the rules down, or when ac
 3. **`src/train.py`**: the training loop. HDPO is the few lines around `loss.backward()`.
 4. **`src/data.py`**: loading, and why sales are not the same as demand.
 5. **`src/main.py`**: puts it together and scores both policies on unseen weeks.
+6. **`src/ppo.py`**: optional PPO challenger. Same simulator and features, but it learns from sampled rewards instead of `backward()`.
 
 Two details worth understanding:
 
@@ -92,4 +95,4 @@ The neural policy costs **9.5% less** (9.5% to 10.6% over three random seeds). W
 2. Replace the straight-through line with plain `return valid`. Predict what happens to training first.
 3. Set `LOOKBACK` to 2 or 16. How much history helps?
 4. Add a cost for stock above store capacity.
-5. Implement REINFORCE or PPO on the same simulator, and compare how many simulated weeks each needs.
+5. Implement REINFORCE or PPO on the same simulator, and compare how many simulated weeks each needs. A PPO challenger is in `src/ppo.py`; run `uv run python src/compare.py` once `data/raw/` is in place.

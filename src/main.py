@@ -3,6 +3,7 @@
 Usage:
     uv run python src/main.py
     uv run python src/main.py --steps 300 --seed 1
+    uv run python src/main.py --ppo --ppo-steps 200
 """
 
 import argparse
@@ -11,7 +12,13 @@ import torch
 
 from data import DEV_END, TEST_END, load_data
 from simulator import Result
-from train import cost_per_unit, evaluate, train_neural_policy, tune_order_up_to
+from train import (
+    cost_per_unit,
+    evaluate,
+    train_neural_policy,
+    train_ppo_policy,
+    tune_order_up_to,
+)
 
 
 def print_row(name: str, result: Result) -> None:
@@ -26,24 +33,44 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=200, help="training steps")
     parser.add_argument("--seed", type=int, default=0, help="initial network weights")
+    parser.add_argument(
+        "--ppo",
+        action="store_true",
+        help="also train a PPO challenger on the same simulator",
+    )
+    parser.add_argument(
+        "--ppo-steps",
+        type=int,
+        default=200,
+        help="PPO training episodes (used with --ppo)",
+    )
     args = parser.parse_args()
     torch.manual_seed(args.seed)
 
     data = load_data()
     baseline = tune_order_up_to(data)
     neural = train_neural_policy(data, args.steps)
+    ppo_policy = train_ppo_policy(data, args.ppo_steps) if args.ppo else None
 
     # The test weeks are used here for the first and only time.
     baseline_result = evaluate(baseline, data, DEV_END, TEST_END)
     neural_result = evaluate(neural, data, DEV_END, TEST_END)
+    ppo_result = (
+        evaluate(ppo_policy, data, DEV_END, TEST_END) if ppo_policy is not None else None
+    )
 
     print(f"\nTest weeks {DEV_END}-{TEST_END - 1}")
     headers = ["lost margin", "spoilage", "holding", "total cost"]
     print(" " * 14 + "".join(f"{h:>13}" for h in headers) + "  cost/unit   served")
     print_row("Order-up-to", baseline_result)
     print_row("Neural (HDPO)", neural_result)
+    if ppo_result is not None:
+        print_row("PPO", ppo_result)
     saving = 1 - cost_per_unit(neural_result) / cost_per_unit(baseline_result)
     print(f"\nThe neural policy costs {saving.item():.1%} less than the baseline.")
+    if ppo_result is not None:
+        ppo_saving = 1 - cost_per_unit(ppo_result) / cost_per_unit(baseline_result)
+        print(f"The PPO policy costs {ppo_saving.item():.1%} less than the baseline.")
 
 
 if __name__ == "__main__":

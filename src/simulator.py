@@ -91,28 +91,41 @@ def simulate(
     weekly_totals = []
     for week in range(start, end):
         order = to_valid_order(policy(state, data, week), data)
-
-        # Serve customers. minimum() passes gradient to whichever side limits
-        # sales, which is how the policy learns if it had too little stock.
-        demand = data.demand[:, week]
-        sales = torch.minimum(state.on_hand, demand)
-        leftover = state.on_hand - sales
-        spoiled = leftover * data.spoilage_rate
+        state, lost_margin, spoilage, holding, demand, sales = advance(
+            state, order, data, week, order_slot
+        )
 
         if week >= start + warm_up:
-            lost_margin = (demand - sales) * data.margin[:, week]
-            spoilage = spoiled * data.unit_cost
-            holding = leftover * data.holding_cost
             weekly_totals.append(
                 torch.stack([lost_margin, spoilage, holding, demand, sales])
             )
 
-        # Put the order in the queue, then move time forward by one week:
-        # column 0 is delivered and the other columns shift left.
-        queue = state.in_transit + order[:, None] * order_slot
-        state = State(
-            on_hand=leftover - spoiled + queue[:, 0],
-            in_transit=torch.nn.functional.pad(queue[:, 1:], (0, 1)),
-        )
-
     return Result(*torch.stack(weekly_totals).sum(dim=0))
+
+
+def advance(
+    state: State,
+    order: torch.Tensor,
+    data: InventoryData,
+    week: int,
+    order_slot: torch.Tensor,
+) -> tuple[State, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sell, spoil, and receive one week. Shared by HDPO's `simulate` and PPO rollouts."""
+    # Serve customers. minimum() passes gradient to whichever side limits
+    # sales, which is how the policy learns if it had too little stock.
+    demand = data.demand[:, week]
+    sales = torch.minimum(state.on_hand, demand)
+    leftover = state.on_hand - sales
+    spoiled = leftover * data.spoilage_rate
+    lost_margin = (demand - sales) * data.margin[:, week]
+    spoilage = spoiled * data.unit_cost
+    holding = leftover * data.holding_cost
+
+    # Put the order in the queue, then move time forward by one week:
+    # column 0 is delivered and the other columns shift left.
+    queue = state.in_transit + order[:, None] * order_slot
+    next_state = State(
+        on_hand=leftover - spoiled + queue[:, 0],
+        in_transit=torch.nn.functional.pad(queue[:, 1:], (0, 1)),
+    )
+    return next_state, lost_margin, spoilage, holding, demand, sales
