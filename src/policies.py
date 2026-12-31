@@ -1,4 +1,4 @@
-"""Two ways to decide how much to order: a classic rule and a neural network."""
+"""Ways to decide how much to order: a classic rule, HDPO's network, and PPO."""
 
 import torch
 from torch import nn
@@ -12,6 +12,47 @@ LOOKBACK = 8  # weeks of past demand a policy may look at
 def recent_demand(data: InventoryData, week: int) -> torch.Tensor:
     """Demand in the LOOKBACK weeks *before* `week`, never `week` itself."""
     return data.demand[:, week - LOOKBACK : week]
+
+
+def n_policy_features() -> int:
+    """Stock, pipeline, demand history, promotions, and SKU facts."""
+    return (1 + MAX_LEAD_TIME) + LOOKBACK + (MAX_LEAD_TIME + 1) + 7
+
+
+def policy_features(state: State, data: InventoryData, week: int) -> torch.Tensor:
+    """Collect only what a planner would really know at the start of `week`.
+
+    Shared by the HDPO network and the PPO actor-critic so both see the same
+    inputs, lookback, and scaling.
+    """
+    scale = data.typical_demand[:, None]
+    # Promotions are planned ahead, so upcoming ones are fair to use. Past
+    # the end of the data we assume there are none.
+    promo = data.promo[:, week : week + MAX_LEAD_TIME + 1]
+    promo = nn.functional.pad(promo, (0, MAX_LEAD_TIME + 1 - promo.shape[1]))
+    # Facts about the SKU, with costs relative to its unit cost.
+    sku_facts = torch.stack(
+        [
+            data.lead_time,
+            data.spoilage_rate,
+            data.margin[:, week] / data.unit_cost,
+            data.holding_cost / data.unit_cost,
+            data.min_order / data.typical_demand,
+            data.case_pack / data.typical_demand,
+            torch.log(data.typical_demand),
+        ],
+        dim=1,
+    )
+    return torch.cat(
+        [
+            state.on_hand[:, None] / scale,
+            state.in_transit / scale,
+            recent_demand(data, week) / scale,
+            promo,
+            sku_facts,
+        ],
+        dim=1,
+    )
 
 
 class OrderUpToPolicy:
@@ -42,7 +83,7 @@ class NeuralPolicy(nn.Module):
     def __init__(self, hidden_size: int = 64):
         super().__init__()
         # The inputs listed in features(): stock, demand, promotions, SKU facts.
-        n_features = (1 + MAX_LEAD_TIME) + LOOKBACK + (MAX_LEAD_TIME + 1) + 7
+        n_features = n_policy_features()
         self.network = nn.Sequential(
             nn.Linear(n_features, hidden_size),
             nn.ELU(),
@@ -54,35 +95,57 @@ class NeuralPolicy(nn.Module):
 
     def features(self, state: State, data: InventoryData, week: int) -> torch.Tensor:
         """Collect only what a planner would really know at the start of `week`."""
-        scale = data.typical_demand[:, None]
-        # Promotions are planned ahead, so upcoming ones are fair to use. Past
-        # the end of the data we assume there are none.
-        promo = data.promo[:, week : week + MAX_LEAD_TIME + 1]
-        promo = nn.functional.pad(promo, (0, MAX_LEAD_TIME + 1 - promo.shape[1]))
-        # Facts about the SKU, with costs relative to its unit cost.
-        sku_facts = torch.stack(
-            [
-                data.lead_time,
-                data.spoilage_rate,
-                data.margin[:, week] / data.unit_cost,
-                data.holding_cost / data.unit_cost,
-                data.min_order / data.typical_demand,
-                data.case_pack / data.typical_demand,
-                torch.log(data.typical_demand),
-            ],
-            dim=1,
-        )
-        return torch.cat(
-            [
-                state.on_hand[:, None] / scale,
-                state.in_transit / scale,
-                recent_demand(data, week) / scale,
-                promo,
-                sku_facts,
-            ],
-            dim=1,
-        )
+        return policy_features(state, data, week)
 
     def forward(self, state: State, data: InventoryData, week: int) -> torch.Tensor:
         weeks_of_demand = self.network(self.features(state, data, week)).squeeze(1)
+        return weeks_of_demand * data.typical_demand
+
+
+class PPOPolicy(nn.Module):
+    """Actor-critic for PPO. Training samples orders; evaluation uses the mean.
+
+    The actor uses the same inputs and hidden sizes as `NeuralPolicy`. Its
+    output is a mean order in weeks of typical demand. A learned standard
+    deviation turns that mean into a Normal distribution, so PPO can try
+    nearby orders and see which sampled rewards were better. The critic
+    estimates the remaining cost-to-go from the same features. At test time
+    the policy is the mean order, so scoring matches the HDPO protocol.
+    """
+
+    def __init__(self, hidden_size: int = 64):
+        super().__init__()
+        n_features = n_policy_features()
+        self.actor = nn.Sequential(
+            nn.Linear(n_features, hidden_size),
+            nn.ELU(),
+            nn.Linear(hidden_size, hidden_size),
+            nn.ELU(),
+            nn.Linear(hidden_size, 1),
+            nn.Softplus(),
+        )
+        self.critic = nn.Sequential(
+            nn.Linear(n_features, hidden_size),
+            nn.ELU(),
+            nn.Linear(hidden_size, hidden_size),
+            nn.ELU(),
+            nn.Linear(hidden_size, 1),
+        )
+        # Start near half a week of demand so early exploration is noticeable
+        # without flooding the simulator with huge random orders.
+        self.log_std = nn.Parameter(torch.tensor(-0.7))
+
+    def features(self, state: State, data: InventoryData, week: int) -> torch.Tensor:
+        return policy_features(state, data, week)
+
+    def distribution(self, features: torch.Tensor) -> torch.distributions.Normal:
+        mean = self.actor(features).squeeze(1)
+        std = self.log_std.exp().expand_as(mean)
+        return torch.distributions.Normal(mean, std)
+
+    def value(self, features: torch.Tensor) -> torch.Tensor:
+        return self.critic(features).squeeze(1)
+
+    def forward(self, state: State, data: InventoryData, week: int) -> torch.Tensor:
+        weeks_of_demand = self.actor(self.features(state, data, week)).squeeze(1)
         return weeks_of_demand * data.typical_demand
